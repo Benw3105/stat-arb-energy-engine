@@ -1,0 +1,165 @@
+# ==========================================================
+# Statistical Arbitrage Engine — Energy Sector (Trader Focus)
+# ==========================================================
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from sklearn.linear_model import LinearRegression
+from itertools import combinations
+import matplotlib.pyplot as plt
+
+# ---------------------
+# 1. DATA PIPELINE
+# ---------------------
+TICKERS = [
+    "XOM","CVX","BP","SHEL","TOT","COP","PBR","EQNR","PSX","VLO",
+    "MPC","HES","OXY","SLB","HAL","BKR","APA","FANG","DVN"
+]
+START_DATE = "2015-01-01"
+
+print("Fetching data...")
+prices = yf.download(TICKERS, start=START_DATE)["Close"].dropna(how='all').ffill().bfill()
+print(f"Downloaded {len(prices.columns)} tickers -> {list(prices.columns)}")
+
+# ---------------------
+# 2. SIGNAL GENERATION
+# ---------------------
+def compute_pair_signals(prices, lookback=60, entry_z=1.5, exit_z=0.5, min_corr=0.7):
+    signals_dict = {}
+    for (a, b) in combinations(prices.columns, 2):
+        s1, s2 = np.log(prices[a]), np.log(prices[b])
+        corr = s1.rolling(lookback).corr(s2).mean()
+        if np.isnan(corr) or corr < min_corr:
+            continue
+
+        spread = s1 - s2
+        mean, std = spread.rolling(lookback).mean(), spread.rolling(lookback).std()
+        zscore = (spread - mean) / std
+
+        # Generate entry/exit signals
+        signal = pd.Series(0, index=spread.index)
+        signal[zscore > entry_z] = -1  # Short spread
+        signal[zscore < -entry_z] = 1  # Long spread
+        signal[(zscore < exit_z) & (zscore > -exit_z)] = 0  # Exit positions
+
+        # Compute position (holds until exit)
+        position = signal.replace(to_replace=0, method='ffill').fillna(0)
+
+        df = pd.DataFrame({"spread": spread, "zscore": zscore, "signal": signal, "position": position})
+        signals_dict[(a, b)] = df.dropna()
+    print(f"Generated {len(signals_dict)} tradable pairs.")
+    return signals_dict
+
+signals_dict = compute_pair_signals(prices)
+
+# ---------------------
+# 3. HEDGE RATIOS
+# ---------------------
+def compute_hedge_ratios(prices, signals_dict):
+    betas = {}
+    logp = np.log(prices)
+    for (a, b) in signals_dict.keys():
+        X, y = logp[b].dropna().values.reshape(-1,1), logp[a].dropna().values
+        n = min(len(X), len(y))
+        if n == 0: 
+            continue
+        X, y = X[-n:], y[-n:]
+        beta = LinearRegression().fit(X, y).coef_[0]
+        betas[(a,b)] = beta
+    print(f"Computed hedge ratios for {len(betas)} pairs.")
+    return betas
+
+beta_dict = compute_hedge_ratios(prices, signals_dict)
+
+# ---------------------
+# 4. BACKTEST
+# ---------------------
+def backtest_pair(prices, signals_dict, beta_dict, pair):
+    a, b = pair
+    df = signals_dict[pair]
+    beta = beta_dict.get(pair, 1.0)
+    r_a = prices[a].pct_change().fillna(0)
+    r_b = prices[b].pct_change().fillna(0)
+    pnl = df["position"].shift(1) * (r_a - beta*r_b)
+    cum_pnl = pnl.cumsum()
+    df_bt = pd.DataFrame({"PnL": pnl, "CumPnL": cum_pnl})
+    return df_bt
+
+# ---------------------
+# 5. STRATEGY SUMMARY
+# ---------------------
+def backtest_all_pairs(prices, signals_dict, beta_dict, top_n=5):
+    results = []
+    for pair, df in signals_dict.items():
+        df = df.dropna()
+        if len(df) < 30:
+            continue
+
+        x, y = pair
+        r_x = prices[x].pct_change().fillna(0)
+        r_y = prices[y].pct_change().fillna(0)
+        beta = beta_dict.get(pair, 1.0)
+        spread_ret = r_x - beta*r_y
+        pos = df["position"].shift(1).fillna(0)
+        pnl = pos * spread_ret
+        cumulative_pnl = pnl.cumsum().iloc[-1]
+        sharpe = (pnl.mean() / pnl.std()) * np.sqrt(252) if pnl.std() > 0 else 0
+        results.append({
+            "Pair": f"{x}-{y}",
+            "Cumulative PnL": cumulative_pnl,
+            "Sharpe": sharpe,
+            "Trades": (df["signal"].diff().abs() > 0).sum()
+        })
+    summary = pd.DataFrame(results).sort_values("Cumulative PnL", ascending=False)
+    print(f"\n===== Top {top_n} Performing Pairs =====")
+    print(summary.head(top_n).to_string(index=False))
+    return summary
+
+summary_df = backtest_all_pairs(prices, signals_dict, beta_dict, top_n=5)
+
+# ---------------------
+# 6. VISUALISE BEST PAIR
+# ---------------------
+def plot_best_pair_dual(pair, prices, signals_dict, beta_dict):
+    if pair not in signals_dict:
+        print(f"{pair} not found in signals_dict")
+        return
+
+    df = signals_dict[pair]
+    beta = beta_dict.get(pair, 1.0)
+    a, b = pair
+    r_a = prices[a].pct_change().fillna(0)
+    r_b = prices[b].pct_change().fillna(0)
+    pnl = df["position"].shift(1) * (r_a - beta*r_b)
+    cum_pnl = pnl.cumsum()
+
+    # --- Figure ---
+    plt.style.use('dark_background')
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14,8), sharex=True,
+                                   gridspec_kw={'height_ratios':[2,1]})
+    fig.suptitle(f"{a} vs {b} — Spread & Cumulative PnL", fontsize=16, weight='bold', color='white')
+
+    # Spread & Signals
+    ax1.plot(df.index, df["spread"], color='deepskyblue', label='Spread', linewidth=1.5)
+    ax1.axhline(df["spread"].mean(), color='gray', linestyle='--', linewidth=1, label='Mean')
+    ax1.scatter(df.index[df["signal"]==1], df["spread"][df["signal"]==1], color='lime', marker='^', s=60, label='Long Entry')
+    ax1.scatter(df.index[df["signal"]==-1], df["spread"][df["signal"]==-1], color='red', marker='v', s=60, label='Short Entry')
+    ax1.set_ylabel("Spread")
+    ax1.legend(loc='upper left', frameon=False)
+    ax1.grid(alpha=0.3, color='gray')
+
+    # Cumulative PnL
+    ax2.plot(cum_pnl.index, cum_pnl, color='orange', label='Cumulative PnL', linewidth=1.8)
+    ax2.set_ylabel("Cum PnL")
+    ax2.set_xlabel("Date")
+    ax2.legend(loc='upper left', frameon=False)
+    ax2.grid(alpha=0.3, color='gray')
+
+    plt.tight_layout(rect=[0,0,1,0.96])
+    plt.show()
+
+# Extract top pair and plot
+best_pair_str = summary_df.iloc[0]["Pair"]
+best_pair = tuple(best_pair_str.split("-"))
+plot_best_pair_dual(best_pair, prices, signals_dict, beta_dict)
